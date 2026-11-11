@@ -8,3 +8,27 @@ wheels/
 
 # Virtual environments
 .venv
+venv/
+
+# Local environment files (never commit real values; .env.example is tracked)
+.env
+.env.local
+.env.*.local
+
+# Node / TypeScript build artifacts
+node_modules/
+*.tsbuildinfo
+
+# Test and tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage/
+.vitest/
+
+# Local recovery archive: kept on disk, must never be tracked
+_archive/
+
+# OS noise
+.DS_Store
