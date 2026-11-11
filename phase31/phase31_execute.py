@@ -88,8 +88,18 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def gate(tag: str) -> dict:
-    """Contamination/integrity gate (spec section 8). Stops on breach."""
+GATE_DIAGNOSTIC = OUT / "phase31_gate_failure.json"
+
+
+def evaluate_gate(tag: str, *, p29_exp_commit: str = P29_EXP_COMMIT,
+                  p29_doc_commit: str = P29_DOC_COMMIT,
+                  p30_commit: str = P30_COMMIT) -> dict:
+    """Pure integrity-gate evaluation: no writes, no exits.
+
+    The pinned commits are parameters solely so the gate can be unit-tested;
+    production call sites never pass them and therefore always use the
+    historical pins recorded above.
+    """
     checks = {
         "golden_reference": sha256_file(ROOT / "phase21_historical_reference.py"),
         "dataset": sha256_file(ROOT / "eurusd_d.csv"),
@@ -97,7 +107,7 @@ def gate(tag: str) -> dict:
     }
     tier1, tier2, p30 = [], [], []
     for f in TIER1_MANIFEST:
-        a = subprocess.run(["git", "rev-parse", f"{P29_EXP_COMMIT}:{f}"],
+        a = subprocess.run(["git", "rev-parse", f"{p29_exp_commit}:{f}"],
                            capture_output=True, text=True, cwd=ROOT
                            ).stdout.strip()[:12]
         b = subprocess.run(["git", "hash-object", f],
@@ -105,7 +115,7 @@ def gate(tag: str) -> dict:
                            ).stdout.strip()[:12]
         tier1.append({"file": f, "ok": a == b})
     for f in TIER2_FILES:
-        a = subprocess.run(["git", "rev-parse", f"{P29_DOC_COMMIT}:{f}"],
+        a = subprocess.run(["git", "rev-parse", f"{p29_doc_commit}:{f}"],
                            capture_output=True, text=True, cwd=ROOT
                            ).stdout.strip()[:12]
         b = subprocess.run(["git", "hash-object", f],
@@ -113,7 +123,7 @@ def gate(tag: str) -> dict:
                            ).stdout.strip()[:12]
         tier2.append({"file": f, "ok": a == b})
     for f in PHASE30_FILES:
-        a = subprocess.run(["git", "rev-parse", f"{P30_COMMIT}:{f}"],
+        a = subprocess.run(["git", "rev-parse", f"{p30_commit}:{f}"],
                            capture_output=True, text=True, cwd=ROOT
                            ).stdout.strip()[:12]
         b = subprocess.run(["git", "hash-object", f],
@@ -134,13 +144,44 @@ def gate(tag: str) -> dict:
           and result["tier1_all_ok"] and result["tier2_all_ok"]
           and result["phase30_all_ok"])
     result["gate_pass"] = ok
-    print(f"[gate:{tag}] pass={ok} "
+    return result
+
+
+def gate(tag: str) -> dict:
+    """Contamination/integrity gate (spec section 8). Fails closed.
+
+    On breach this MUST NOT open, truncate or replace any historical
+    artifact — in particular not ``phase31_runtime_log.json``, which is the
+    record of the original 2026-09-26 execution. The diagnostic is written to
+    a dedicated file and echoed to stderr before exiting non-zero.
+    """
+    result = evaluate_gate(tag)
+    print(f"[gate:{tag}] pass={result['gate_pass']} "
           f"tier1={result['tier1_all_ok']} tier2={result['tier2_all_ok']} "
           f"p30={result['phase30_all_ok']}")
-    if not ok:
-        with open(OUT / "phase31_runtime_log.json", "w") as fh:
+    if not result["gate_pass"]:
+        OUT.mkdir(parents=True, exist_ok=True)
+        with open(GATE_DIAGNOSTIC, "w") as fh:
             json.dump({"breach": result}, fh, indent=2)
-        raise SystemExit("PHASE 31 STOP: integrity gate breach — see log.")
+        failed = [x["file"] for x in
+                  result["tier1"] + result["tier2"] + result["phase30"]
+                  if not x["ok"]]
+        print(json.dumps({
+            "gate": tag,
+            "gate_pass": False,
+            "tier1_all_ok": result["tier1_all_ok"],
+            "tier2_all_ok": result["tier2_all_ok"],
+            "phase30_all_ok": result["phase30_all_ok"],
+            "failed_entries": failed,
+            "pinned": {"p29_exp": P29_EXP_COMMIT, "p29_doc": P29_DOC_COMMIT,
+                       "p30": P30_COMMIT},
+            "diagnostic": str(GATE_DIAGNOSTIC.relative_to(ROOT)),
+            "historical_runtime_log_touched": False,
+        }, indent=2), file=sys.stderr)
+        raise SystemExit(
+            f"PHASE 31 STOP: integrity gate breach ({tag}) — diagnostic "
+            f"written to {GATE_DIAGNOSTIC.name}; historical runtime log untouched."
+        )
     return result
 
 
