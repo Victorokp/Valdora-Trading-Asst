@@ -45,3 +45,46 @@ jobs:
       # NOTE: tests/test_phase21_historical_reference.py and phase27-31 suites are
       # intentionally excluded: several regenerate committed research artifacts.
       # Classification: RESEARCH_REPRODUCTION_AUDIT_2026-11-11.md
+
+  phase31-gate:
+    name: Phase 31 fail-closed gate semantics
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The gate compares working-tree blobs against three historical
+          # commits (3831031f, a3dc35e, 2011d23); a shallow clone would make
+          # every comparison vacuous.
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        run: python -m pip install --upgrade pip uv
+      - name: Verify lockfile is unchanged
+        run: uv lock --check
+      # The suite deliberately exercises the real executor (which writes a
+      # breach diagnostic), so it never runs in the checkout: a throwaway
+      # clone keeps phase31/results/ and the historical runtime log untouched.
+      - name: Create isolated temporary workspace
+        run: |
+          tmp="$(mktemp -d)"
+          echo "PHASE31_TMP=$tmp" >> "$GITHUB_ENV"
+          git clone --quiet --no-hardlinks "$PWD" "$tmp"
+      - name: Sync locked environment in the isolated workspace
+        working-directory: ${{ env.PHASE31_TMP }}
+        run: uv sync --frozen
+      - name: Fail-closed gate regression suite (7 tests)
+        working-directory: ${{ env.PHASE31_TMP }}
+        run: |
+          uv run --frozen python -m unittest -v phase31.tests.test_phase31_gate_failclosed
+          # The suite must clean up its own diagnostic; a dirty tree here
+          # means an artifact leaked out of the temporary workspace.
+          test -z "$(git status --porcelain)"
+      - name: Remove the isolated workspace
+        if: always()
+        run: rm -rf "${{ env.PHASE31_TMP }}"
+      # NOTE: this job asserts the historical pins, the untouched runtime log and
+      # both B1 artifact sets. It never executes a Phase-31 experiment, never
+      # downloads market data, and never re-pins the gate to make it pass.

@@ -111,6 +111,13 @@ class Phase31GateFailClosedTests(unittest.TestCase):
                           "PHASE30_SPECIFICATION.md"])
         self.assertIn("failed_entries", proc.stderr)
         self.assertIn("historical_runtime_log_touched", proc.stderr)
+        # The diagnostic must name the pin that actually mismatched, so a
+        # future baseline change cannot be mistaken for a passing gate.
+        self.assertIn("3831031f02938125fd34d9e18eb9ce2562fe992e", proc.stderr)
+        self.assertIn("PHASE30_SPECIFICATION.md", proc.stderr)
+        self.assertIn("PHASE30_EXPERIMENT_REGISTRY.md", proc.stderr)
+        self.assertIn(DIAGNOSTIC.name, proc.stderr)
+        self.assertNotIn(LOG.name, proc.stderr)
 
     def test_06_valid_gate_follows_existing_path_without_writing(self) -> None:
         """A passing gate returns normally, writes nothing and computes no stats.
