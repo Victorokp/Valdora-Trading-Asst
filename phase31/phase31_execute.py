@@ -89,6 +89,50 @@ def sha256_file(path: Path) -> str:
 
 
 GATE_DIAGNOSTIC = OUT / "phase31_gate_failure.json"
+GIT_TIMEOUT_SECONDS = 60
+
+
+def _git_output(args: list[str]) -> tuple[str, str | None]:
+    """Run git and return ``(stdout, error)``. Never raises, never trusts output.
+
+    A non-zero exit, an OS-level failure or empty stdout all count as errors:
+    the gate must not read "git could not answer" as "the hashes agree".
+    """
+    try:
+        proc = subprocess.run(["git", *args], capture_output=True, text=True,
+                              cwd=ROOT, timeout=GIT_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "", f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        return "", f"exit {proc.returncode}: {detail[0] if detail else 'no stderr'}"
+    out = (proc.stdout or "").strip()
+    if not out:
+        return "", "empty output"
+    return out, None
+
+
+def _compare_blob(f: str, commit: str) -> dict:
+    """Compare a working-tree blob against the pinned commit's blob.
+
+    Every failure mode is explicit and fatal to the check: a failed
+    ``git rev-parse``, a failed ``git hash-object``, empty output from either,
+    or a genuine mismatch.
+    """
+    expected, expected_err = _git_output(["rev-parse", f"{commit}:{f}"])
+    actual, actual_err = _git_output(["hash-object", f])
+    entry = {"file": f, "pinned": commit, "expected": expected[:12],
+             "actual": actual[:12], "ok": False, "diagnostic": None}
+    if expected_err is not None:
+        entry["diagnostic"] = f"git rev-parse failed for {commit}:{f} ({expected_err})"
+    elif actual_err is not None:
+        entry["diagnostic"] = f"git hash-object failed for {f} ({actual_err})"
+    elif expected != actual:
+        entry["diagnostic"] = (f"blob mismatch for {f}: pinned {expected[:12]}"
+                               f" != working tree {actual[:12]}")
+    else:
+        entry["ok"] = True
+    return entry
 
 
 def evaluate_gate(tag: str, *, p29_exp_commit: str = P29_EXP_COMMIT,
@@ -105,31 +149,9 @@ def evaluate_gate(tag: str, *, p29_exp_commit: str = P29_EXP_COMMIT,
         "dataset": sha256_file(ROOT / "eurusd_d.csv"),
         "ledger": sha256_file(LEDGER),
     }
-    tier1, tier2, p30 = [], [], []
-    for f in TIER1_MANIFEST:
-        a = subprocess.run(["git", "rev-parse", f"{p29_exp_commit}:{f}"],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        b = subprocess.run(["git", "hash-object", f],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        tier1.append({"file": f, "ok": a == b})
-    for f in TIER2_FILES:
-        a = subprocess.run(["git", "rev-parse", f"{p29_doc_commit}:{f}"],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        b = subprocess.run(["git", "hash-object", f],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        tier2.append({"file": f, "ok": a == b})
-    for f in PHASE30_FILES:
-        a = subprocess.run(["git", "rev-parse", f"{p30_commit}:{f}"],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        b = subprocess.run(["git", "hash-object", f],
-                           capture_output=True, text=True, cwd=ROOT
-                           ).stdout.strip()[:12]
-        p30.append({"file": f, "ok": a == b})
+    tier1 = [_compare_blob(f, p29_exp_commit) for f in TIER1_MANIFEST]
+    tier2 = [_compare_blob(f, p29_doc_commit) for f in TIER2_FILES]
+    p30 = [_compare_blob(f, p30_commit) for f in PHASE30_FILES]
     result = {
         "tag": tag,
         "hashes": checks,
@@ -166,6 +188,9 @@ def gate(tag: str) -> dict:
         failed = [x["file"] for x in
                   result["tier1"] + result["tier2"] + result["phase30"]
                   if not x["ok"]]
+        failures = [{"file": x["file"], "reason": x.get("diagnostic")}
+                    for x in result["tier1"] + result["tier2"] + result["phase30"]
+                    if not x["ok"]]
         print(json.dumps({
             "gate": tag,
             "gate_pass": False,
@@ -173,6 +198,7 @@ def gate(tag: str) -> dict:
             "tier2_all_ok": result["tier2_all_ok"],
             "phase30_all_ok": result["phase30_all_ok"],
             "failed_entries": failed,
+            "failures": failures,
             "pinned": {"p29_exp": P29_EXP_COMMIT, "p29_doc": P29_DOC_COMMIT,
                        "p30": P30_COMMIT},
             "diagnostic": str(GATE_DIAGNOSTIC.relative_to(ROOT)),

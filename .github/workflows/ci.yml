@@ -78,8 +78,10 @@ jobs:
       - name: Fail-closed gate regression suite (7 tests)
         working-directory: ${{ env.PHASE31_TMP }}
         run: |
-          uv run --frozen python -m unittest -v phase31.tests.test_phase31_gate_failclosed
-          # The suite must clean up its own diagnostic; a dirty tree here
+          uv run --frozen python -m unittest -v \
+            phase31.tests.test_phase31_gate_failclosed \
+            phase31.tests.test_phase31_gate_git_failures
+          # The suites must clean up their own diagnostics; a dirty tree here
           # means an artifact leaked out of the temporary workspace.
           test -z "$(git status --porcelain)"
       - name: Remove the isolated workspace
