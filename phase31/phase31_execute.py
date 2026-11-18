@@ -79,6 +79,15 @@ P29_EXP_COMMIT = "a3dc35ee9a51d42dd3c56f239deac9cd60d726e9"
 P29_DOC_COMMIT = "2011d2385b525be92d5e39fcb214ee44661a7479"
 P30_COMMIT = "3831031f02938125fd34d9e18eb9ce2562fe992e"
 
+# Frozen manifest sizes. PHASE30_SPECIFICATION.md section 2 freezes the Phase-29
+# evidence ("Phase-29 artifacts ... verified byte-identical to a3dc35e") as a
+# category rather than a count, so the authoritative sizes are the lists as
+# frozen at the Phase-31 execution commit 76e9c3e: 19 Phase-29 artifacts,
+# 3 Phase-29 documents, 2 Phase-30 documents. A gate evaluated over a shorter
+# list must fail rather than pass vacuously.
+EXPECTED_MANIFEST_SIZES = {"TIER1_MANIFEST": 19, "TIER2_FILES": 3,
+                           "PHASE30_FILES": 2}
+
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -135,6 +144,51 @@ def _compare_blob(f: str, commit: str) -> dict:
     return entry
 
 
+def _manifest_error(name: str, files: list[str], expected: int) -> str | None:
+    """Return why a manifest is unusable, or ``None`` when it is intact.
+
+    ``all([])`` is True, so an emptied or shortened manifest would otherwise
+    pass every tier vacuously. Empty, wrong-sized and duplicated manifests are
+    therefore explicit gate failures.
+    """
+    if not files:
+        return f"{name} is empty (expected {expected} entries)"
+    if len(files) != expected:
+        return f"{name} has {len(files)} entries, expected {expected}"
+    seen: set[str] = set()
+    duplicates = []
+    for f in files:
+        if f in seen:
+            duplicates.append(f)
+        seen.add(f)
+    if duplicates:
+        return f"{name} has duplicate entries: {sorted(set(duplicates))}"
+    return None
+
+
+def _tier_entries(name: str, files: list[str], expected: int,
+                  commit: str) -> list[dict]:
+    """Blob comparisons for one tier, or a single failing manifest entry."""
+    problem = _manifest_error(name, files, expected)
+    if problem is not None:
+        return [{"file": f"<{name}>", "pinned": commit, "expected": "",
+                 "actual": "", "ok": False, "diagnostic": problem}]
+    return [_compare_blob(f, commit) for f in files]
+
+
+def _file_sha256(name: str, path: Path) -> tuple[str, str | None]:
+    """Hash a pre-gate input, turning OS-level failures into diagnostics.
+
+    Only ``OSError`` is converted (missing file, unreadable file, directory);
+    anything else is a programming error and is allowed to propagate.
+    """
+    try:
+        return sha256_file(path), None
+    except OSError as exc:
+        return "", (f"{name} unreadable at {path.name}"
+                     f" ({type(exc).__name__}: {exc.strerror or exc})")
+
+
 def evaluate_gate(tag: str, *, p29_exp_commit: str = P29_EXP_COMMIT,
                   p29_doc_commit: str = P29_DOC_COMMIT,
                   p30_commit: str = P30_COMMIT) -> dict:
@@ -144,23 +198,36 @@ def evaluate_gate(tag: str, *, p29_exp_commit: str = P29_EXP_COMMIT,
     production call sites never pass them and therefore always use the
     historical pins recorded above.
     """
-    checks = {
-        "golden_reference": sha256_file(ROOT / "phase21_historical_reference.py"),
-        "dataset": sha256_file(ROOT / "eurusd_d.csv"),
-        "ledger": sha256_file(LEDGER),
-    }
-    tier1 = [_compare_blob(f, p29_exp_commit) for f in TIER1_MANIFEST]
-    tier2 = [_compare_blob(f, p29_doc_commit) for f in TIER2_FILES]
-    p30 = [_compare_blob(f, p30_commit) for f in PHASE30_FILES]
+    checks: dict[str, str] = {}
+    input_errors: list[dict] = []
+    for name, path, _expected_sha in (
+            ("golden_reference", ROOT / "phase21_historical_reference.py",
+             GOLDEN_REFERENCE_SHA256),
+            ("dataset", ROOT / "eurusd_d.csv", DATASET_SHA256),
+            ("ledger", LEDGER, LEDGER_SHA256)):
+        digest, error = _file_sha256(name, path)
+        checks[name] = digest
+        if error is not None:
+            input_errors.append({"file": name, "reason": error})
+    tier1 = _tier_entries("TIER1_MANIFEST", TIER1_MANIFEST,
+                          EXPECTED_MANIFEST_SIZES["TIER1_MANIFEST"],
+                          p29_exp_commit)
+    tier2 = _tier_entries("TIER2_FILES", TIER2_FILES,
+                          EXPECTED_MANIFEST_SIZES["TIER2_FILES"],
+                          p29_doc_commit)
+    p30 = _tier_entries("PHASE30_FILES", PHASE30_FILES,
+                        EXPECTED_MANIFEST_SIZES["PHASE30_FILES"], p30_commit)
     result = {
         "tag": tag,
         "hashes": checks,
+        "input_errors": input_errors,
         "tier1_all_ok": all(x["ok"] for x in tier1),
         "tier2_all_ok": all(x["ok"] for x in tier2),
         "phase30_all_ok": all(x["ok"] for x in p30),
         "tier1": tier1, "tier2": tier2, "phase30": p30,
     }
-    ok = (checks["golden_reference"] == GOLDEN_REFERENCE_SHA256
+    ok = (not input_errors
+          and checks["golden_reference"] == GOLDEN_REFERENCE_SHA256
           and checks["dataset"] == DATASET_SHA256
           and checks["ledger"] == LEDGER_SHA256
           and result["tier1_all_ok"] and result["tier2_all_ok"]
@@ -182,15 +249,17 @@ def gate(tag: str) -> dict:
           f"tier1={result['tier1_all_ok']} tier2={result['tier2_all_ok']} "
           f"p30={result['phase30_all_ok']}")
     if not result["gate_pass"]:
+        failed = [x["file"] for x in
+                  result["tier1"] + result["tier2"] + result["phase30"]
+                  if not x["ok"]] + [e["file"] for e in result.get("input_errors", [])]
+        failures = [{"file": x["file"], "reason": x.get("diagnostic")}
+                    for x in result["tier1"] + result["tier2"] + result["phase30"]
+                    if not x["ok"]] + list(result.get("input_errors", []))
+        result["failed_entries"] = failed
+        result["failures"] = failures
         OUT.mkdir(parents=True, exist_ok=True)
         with open(GATE_DIAGNOSTIC, "w") as fh:
             json.dump({"breach": result}, fh, indent=2)
-        failed = [x["file"] for x in
-                  result["tier1"] + result["tier2"] + result["phase30"]
-                  if not x["ok"]]
-        failures = [{"file": x["file"], "reason": x.get("diagnostic")}
-                    for x in result["tier1"] + result["tier2"] + result["phase30"]
-                    if not x["ok"]]
         print(json.dumps({
             "gate": tag,
             "gate_pass": False,
@@ -199,6 +268,7 @@ def gate(tag: str) -> dict:
             "phase30_all_ok": result["phase30_all_ok"],
             "failed_entries": failed,
             "failures": failures,
+            "input_errors": result.get("input_errors", []),
             "pinned": {"p29_exp": P29_EXP_COMMIT, "p29_doc": P29_DOC_COMMIT,
                        "p30": P30_COMMIT},
             "diagnostic": str(GATE_DIAGNOSTIC.relative_to(ROOT)),

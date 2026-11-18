@@ -102,3 +102,28 @@ They are run in an isolated clone (Git history required), never against historic
   record of the 2026-09-26 execution.
 - It does **not** alter the B1 original/corrected separation or the C3 registry-defined recovery
   requirement (17 trades, 18 inclusive).
+
+## 8. Second hardening pass (2026-11-11)
+
+Four residual gaps found in review are now closed. Statistical logic, pins and evidence are still
+untouched.
+
+1. **Manifest guards.** `EXPECTED_MANIFEST_SIZES` pins the frozen sizes (19 Phase-29 artifacts,
+   3 Phase-29 documents, 2 Phase-30 documents — the lists as frozen at the execution commit
+   `76e9c3e`; `PHASE30_SPECIFICATION.md` §2 freezes the evidence by category, not by count).
+   `_manifest_error()` rejects an empty list, a wrong-sized list and duplicate entries, because
+   `all([])` is `True` and an emptied manifest would otherwise pass every tier vacuously.
+2. **Pre-gate input errors are structured.** `_file_sha256()` converts `OSError` (missing file,
+   unreadable file, directory-instead-of-file) into an `input_errors` entry; the gate fails and the
+   diagnostic names the input. Only `OSError` is caught — programming errors still propagate.
+3. **Deterministic breach fixture.** The fail-closed tests no longer rely on the live pins. They
+   copy the tree into a temporary directory with **no `.git`**, so the gate cannot resolve the
+   pinned commits and always stops before reading the ledger. CI therefore cannot drift into
+   running A1/B1 statistics if a future re-pin would otherwise make the gate pass.
+4. **Diagnostics carry the failure list.** The breach record (file and stderr) now includes
+   `failed_entries`, `failures` and `input_errors`, so a failed command is distinguishable from a
+   genuine blob mismatch without reading the code.
+
+CI also runs all three gate suites in the throwaway clone and declares `permissions: contents: read`
+(the jobs only read the repository). The suite count is no longer in the step label, since it drifts
+with every added test.

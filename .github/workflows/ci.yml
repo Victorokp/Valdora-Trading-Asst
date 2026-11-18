@@ -5,6 +5,11 @@ on:
   push:
     branches: [main]
 
+# Least privilege: every job only reads the repository (no releases, packages,
+# issues or PR writes). Checkout works with read-only contents.
+permissions:
+  contents: read
+
 jobs:
   checks:
     name: Typecheck, test, build
@@ -75,12 +80,13 @@ jobs:
       - name: Sync locked environment in the isolated workspace
         working-directory: ${{ env.PHASE31_TMP }}
         run: uv sync --frozen
-      - name: Fail-closed gate regression suites (14 tests)
+      - name: Fail-closed gate regression suites (fail-closed, Git failures, manifests)
         working-directory: ${{ env.PHASE31_TMP }}
         run: |
           uv run --frozen python -m unittest -v \
             phase31.tests.test_phase31_gate_failclosed \
-            phase31.tests.test_phase31_gate_git_failures
+            phase31.tests.test_phase31_gate_git_failures \
+            phase31.tests.test_phase31_gate_manifests
           # The suites must clean up their own diagnostics; a dirty tree here
           # means an artifact leaked out of the temporary workspace.
           test -z "$(git status --porcelain)"

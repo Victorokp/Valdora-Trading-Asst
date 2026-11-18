@@ -3,18 +3,21 @@
 The original comparison was ``stdout(rev-parse) == stdout(hash-object)``. When
 both subprocesses fail they both print nothing, so ``"" == ""`` made every
 entry "ok" and a broken or shallow repository produced a *passing* integrity
-gate. These tests pin the hardened contract: a non-zero exit, empty output, or
-a genuine mismatch is always a failed check, and a breach never touches the
-historical runtime log.
+gate. These tests pin the hardened contract: a non-zero exit, empty output, a
+timeout, a missing executable or a genuine mismatch is always a failed check,
+and a breach never touches the historical runtime log.
 
 Git is mocked here — the real repository is never corrupted.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -88,6 +91,12 @@ class Phase31GateGitFailureTests(unittest.TestCase):
                                 else "bbbbbbbbbbbb")
             if mode == "match":
                 return FakeProc(0, "cccccccccccc")
+            if mode == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 60)
+            if mode == "oserror":
+                raise FileNotFoundError(2, "No such file or directory", "git")
+            if mode == "nonzero_with_stdout":
+                return FakeProc(1, "dddddddddddd", "fatal: ambiguous argument")
             raise AssertionError(f"unexpected git invocation: {cmd}")
 
         with mock.patch.object(module.subprocess, "run", side_effect=fake_run):
@@ -144,7 +153,7 @@ class Phase31GateGitFailureTests(unittest.TestCase):
     def test_06_breach_preserves_runtime_log_bytes_and_mtime(self) -> None:
         module = load_executor()
         breach = {
-            "tag": "unit-test", "hashes": {},
+            "tag": "unit-test", "hashes": {}, "input_errors": [],
             "tier1_all_ok": False, "tier2_all_ok": True, "phase30_all_ok": True,
             "tier1": [{"file": "TIER1_DOC.md", "ok": False,
                        "diagnostic": "git rev-parse failed for deadbeef:TIER1_DOC.md (exit 128: fatal)"}],
@@ -162,7 +171,7 @@ class Phase31GateGitFailureTests(unittest.TestCase):
     def test_07_breach_modifies_no_other_result_file(self) -> None:
         module = load_executor()
         breach = {
-            "tag": "unit-test", "hashes": {},
+            "tag": "unit-test", "hashes": {}, "input_errors": [],
             "tier1_all_ok": False, "tier2_all_ok": False, "phase30_all_ok": False,
             "tier1": [{"file": "A", "ok": False, "diagnostic": "empty output"}],
             "tier2": [{"file": "B", "ok": False, "diagnostic": "empty output"}],
@@ -173,6 +182,49 @@ class Phase31GateGitFailureTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 module.gate("unit-test")
         self.assertEqual(snapshot(), self.artifacts)
+
+    def test_08_timeout_is_a_failed_check(self) -> None:
+        result = self._evaluate("timeout")
+        self._assert_all_failed(result)
+        reasons = {e["diagnostic"] for e in result["phase30"]}
+        self.assertTrue(all("TimeoutExpired" in r for r in reasons), reasons)
+
+    def test_09_missing_git_executable_is_a_failed_check(self) -> None:
+        result = self._evaluate("oserror")
+        self._assert_all_failed(result)
+        reasons = {e["diagnostic"] for e in result["phase30"]}
+        self.assertTrue(all("FileNotFoundError" in r for r in reasons), reasons)
+
+    def test_10_nonzero_exit_with_stdout_still_fails(self) -> None:
+        result = self._evaluate("nonzero_with_stdout")
+        self._assert_all_failed(result)
+        reasons = {e["diagnostic"] for e in result["phase30"]}
+        self.assertTrue(all("exit 1" in r for r in reasons), reasons)
+        self.assertTrue(all("ambiguous argument" in r for r in reasons), reasons)
+
+    def test_11_failures_array_is_emitted(self) -> None:
+        module = load_executor()
+        breach = {
+            "tag": "unit-test", "hashes": {},
+            "input_errors": [{"file": "ledger", "reason": "ledger unreadable at x (IsADirectoryError)"}],
+            "tier1_all_ok": False, "tier2_all_ok": True, "phase30_all_ok": True,
+            "tier1": [{"file": "TIER1_DOC.md", "ok": False,
+                       "diagnostic": "git hash-object failed for TIER1_DOC.md (empty output)"}],
+            "tier2": [], "phase30": [], "gate_pass": False,
+        }
+        buffer = io.StringIO()
+        with mock.patch.object(module, "evaluate_gate", return_value=breach):
+            with contextlib.redirect_stderr(buffer):
+                with self.assertRaises(SystemExit):
+                    module.gate("unit-test")
+        payload = json.loads(buffer.getvalue())
+        self.assertFalse(payload["gate_pass"])
+        self.assertIn("failures", payload)
+        reasons = {f["reason"] for f in payload["failures"]}
+        self.assertIn("git hash-object failed for TIER1_DOC.md (empty output)", reasons)
+        self.assertTrue(any("ledger unreadable" in (r or "") for r in reasons))
+        self.assertEqual(payload["input_errors"][0]["file"], "ledger")
+        self.assertIn("failures", DIAGNOSTIC.read_text())
 
 
 if __name__ == "__main__":
