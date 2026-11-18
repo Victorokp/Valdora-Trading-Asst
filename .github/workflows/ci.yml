@@ -75,7 +75,7 @@ jobs:
       - name: Sync locked environment in the isolated workspace
         working-directory: ${{ env.PHASE31_TMP }}
         run: uv sync --frozen
-      - name: Fail-closed gate regression suite (7 tests)
+      - name: Fail-closed gate regression suites (14 tests)
         working-directory: ${{ env.PHASE31_TMP }}
         run: |
           uv run --frozen python -m unittest -v \
